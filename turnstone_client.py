@@ -4,6 +4,7 @@ for why). Shared by voice_test.py (push-to-talk CLI) and assistant_app.py
 """
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -39,8 +40,70 @@ if not TURNSTONE_TOKEN:
     )
 
 TURNSTONE_MODEL = "voice-fast"  # Qwen3.5-9B, reasoning disabled -- confirmed ~1.6s/turn once warm
-TURNSTONE_PERSONA = "researcher"  # matches "quizzing me / tech info" use case, not orchestration
+# Overridable (ORBIT_PERSONA env var) so a persona that actually lists the
+# homelab MCP tools can be used without editing code. "researcher" stays the
+# default (matches the "quizzing me / tech info" use case), but note its
+# allowlist includes tool_search, which makes MCP tools a *soft* set: the
+# model has to search for e.g. mcp__homelab__proxmox_inventory before it can
+# call it (an extra round per check). A persona with a hard allowlist that
+# names the homelab tools directly answers status questions in one call.
+TURNSTONE_PERSONA = os.environ.get("ORBIT_PERSONA", "researcher")
 HEADERS = {"Authorization": f"Bearer {TURNSTONE_TOKEN}", "Content-Type": "application/json"}
+
+# Tools this voice client approves without asking. A voice turn has nobody at
+# a screen to click "approve", so anything NOT on this list is denied
+# automatically in ask() (see _deny_pending_approval) instead of leaving the
+# turn stuck in Turnstone's "approval" state until ask() times out -- which is
+# exactly what happened before this list included the homelab tools: a
+# status question made the model call an MCP tool, the workstream waited for
+# an approval that could never come, and the user heard nothing for 120s.
+#
+# Builtins: the researcher persona's original read-only set. Homelab: the
+# read-only checks from the homelab MCP server (Proxmox, unraid, Docker,
+# Uptime Kuma, Plex, backups, Vault, AD/DNS, wiki...). Deliberately NOT
+# included: vuln_record and vuln_mitigation, which write to the CVE tracker.
+# Names are matched exactly by Turnstone (no wildcards).
+_BUILTIN_TOOLS = ["read_file", "search", "web_fetch", "web_search", "recall", "memory", "tool_search"]
+_HOMELAB_READONLY_TOOLS = [
+    "ad_health", "apt_policy", "ca_health", "capacity_report", "cmdb_drift", "cmdb_find",
+    "dhcp_status", "dns_health", "dns_lookup", "doc_excerpt", "docker_ps", "duplicati_status",
+    "entra_sync_health", "exchange_health", "gpo_overview", "homelab_snapshot", "k3s_health",
+    "lancache_stats", "m365_health", "plex_health", "proxmox_inventory", "proxmox_storage",
+    "relay_health", "ssh_cert_renewal_log", "tailscale_status", "unraid_storage",
+    "uptime_kuma_down", "vault_status", "vaultwarden_health", "vuln_group", "vuln_summary",
+    "watchtower_report", "wazuh_agents", "wazuh_alerts", "wazuh_health", "wazuh_sca",
+    "wazuh_vulnerabilities", "wifi_auth_health", "wifi_auth_report", "wiki_page", "wiki_search",
+    "zammad_open_tickets", "zammad_stack",
+]
+VOICE_AUTO_APPROVE_TOOLS = _BUILTIN_TOOLS + [f"mcp__homelab__{t}" for t in _HOMELAB_READONLY_TOOLS]
+
+# Prepended to the FIRST message of each conversation (the persona prompt is
+# server-side and shared with text use, so voice rules travel with the
+# conversation instead). Learned from the phone version of Orbit (FreePBX
+# extension), where a 9B model otherwise: answered "is X ok?" from
+# imagination instead of checking, said "let me check" and then didn't,
+# padded every reply with "anything else?", and invented facts about the
+# homelab. Kept short -- long prompts dilute.
+VOICE_RULES = (
+    "[Voice mode: your reply is read aloud by text-to-speech. Answer in one to three short, plain "
+    "sentences: no lists, markdown, emojis, IDs or IP addresses unless asked. For any question about "
+    "the current state of something (is it up, what's running, how much space, any errors), call the "
+    "right tool first and answer from its result; never answer live status from memory. Never say you "
+    "will check something without calling the tool in the same turn. Don't end with offers of more help.]"
+)
+
+# Optional local facts about YOUR environment (gitignored -- keeps homelab
+# specifics out of this public repo). One short paragraph is plenty, e.g.
+# what your hosts are called and what runs where; it stops the model
+# inventing an answer to "tell me about my setup".
+_FACTS_FILE = os.path.join(os.path.dirname(__file__), ".orbit_facts.txt")
+VOICE_FACTS = open(_FACTS_FILE, encoding="utf-8").read().strip() if os.path.isfile(_FACTS_FILE) else ""
+
+# "Let me check the nodes." with no tool call behind it -- the turn ends and
+# nothing ever comes back. Seen repeatedly on the phone version.
+_PROMISE_RE = re.compile(
+    r"\b(let me|i'?ll|i will|i'?m going to|one moment|give me a (moment|second))\b.{0,40}"
+    r"\b(check|look|pull|find|see|get|fetch)", re.I)
 
 # Set after create_conversation() -- interactive workstreams live on a
 # node (turnstone-server), not in-process on the console like
@@ -59,7 +122,7 @@ def _call(method, path, body=None, params=None, base=None):
         return resp.status, (json.loads(raw) if raw else {})
 
 
-def create_conversation(model="", persona=TURNSTONE_PERSONA, first_message=""):
+def create_conversation(model="", persona=TURNSTONE_PERSONA, first_message="", on_poll=None, on_tool=None):
     """Create a real interactive workstream (not a coordinator) routed to
     an actual turnstone-server node. Sets the module-level TURNSTONE_BASE
     to that node's own URL -- events/send for interactive workstreams
@@ -79,12 +142,13 @@ def create_conversation(model="", persona=TURNSTONE_PERSONA, first_message=""):
     # writes, nothing destructive). A blanket auto_approve=True would also
     # silently cover any tool a future persona/config change adds, which
     # is a broader grant than this task actually needs.
+    #
+    # The list now also covers the homelab MCP server's read-only checks --
+    # see VOICE_AUTO_APPROVE_TOOLS for what's in it, what's deliberately
+    # left out, and why an unlisted tool is denied rather than left waiting.
     body = {
         "persona": persona,
-        "auto_approve_tools": [
-            "read_file", "search", "web_fetch", "web_search", "recall",
-            "memory", "tool_search",
-        ],
+        "auto_approve_tools": VOICE_AUTO_APPROVE_TOOLS,
     }
     if model:
         body["model"] = model
@@ -112,11 +176,85 @@ def create_conversation(model="", persona=TURNSTONE_PERSONA, first_message=""):
 
     TURNSTONE_BASE = node_url.rstrip("/") + "/v1/api"
     if first_message:
-        return ws_id, ask(ws_id, first_message)
+        return ws_id, ask(ws_id, voice_preamble() + first_message, on_poll=on_poll, on_tool=on_tool)
     return ws_id, ""
 
 
-def ask(ws_id, message, timeout_s=120, poll_interval=0.5, on_poll=None):
+def voice_preamble():
+    """Voice rules (+ local facts, if any) to put in front of the first
+    message of a conversation. See VOICE_RULES / VOICE_FACTS."""
+    facts = f"[About my environment: {VOICE_FACTS}]\n" if VOICE_FACTS else ""
+    return VOICE_RULES + "\n" + facts
+
+
+def ask(ws_id, message, timeout_s=120, poll_interval=0.5, on_poll=None, on_tool=None):
+    """Send a message and get the spoken answer, catching the "I'll check"
+    non-answer (see _PROMISE_RE).
+
+    on_tool: optional callback, called once with each tool name (e.g.
+    "mcp__homelab__proxmox_inventory") the moment the turn is seen calling
+    it -- the GUI uses it to say a short "Checking Proxmox..." filler
+    instead of sitting in silence (see tts.FillerVoice).
+
+    If the reply promises a check ("let me look at the nodes") but no tool
+    ran during the turn, the model stopped before doing the work and the
+    caller would otherwise just hear the promise and then nothing. Send one
+    nudge to the same workstream and use that answer instead.
+    """
+    tools_seen = set()
+
+    def _track(name):
+        tools_seen.add(name)
+        if on_tool:
+            on_tool(name)
+
+    answer = _ask_once(ws_id, message, timeout_s, poll_interval, on_poll, _track)
+    if answer and not tools_seen and _PROMISE_RE.search(answer):
+        print(f"[turnstone] reply promised a check but called no tool -- nudging: {answer!r}")
+        nudged = _ask_once(ws_id, "Go ahead and check now using the right tool, then give me the answer.",
+                           timeout_s, poll_interval, on_poll, _track)
+        answer = nudged or answer
+    return answer
+
+
+def _tool_names(msg):
+    """Tool names in one workstream message: an assistant row's tool_calls
+    (OpenAI shape, stored as a list or a JSON string), or a tool-result
+    row's tool_name. Defensive about shape -- this endpoint's field names
+    have surprised us before (see _ask_once's notes on _event_id)."""
+    names = []
+    calls = msg.get("tool_calls")
+    if isinstance(calls, str):
+        try:
+            calls = json.loads(calls)
+        except ValueError:
+            calls = None
+    for c in calls or []:
+        name = (c.get("function") or {}).get("name") if isinstance(c, dict) else None
+        if name:
+            names.append(name)
+    if msg.get("role") == "tool" and msg.get("tool_name"):
+        names.append(msg["tool_name"])
+    return names
+
+
+def _deny_pending_approval(ws_id):
+    """The workstream is waiting for a human to approve a tool call that's
+    not in VOICE_AUTO_APPROVE_TOOLS. Nobody is at a screen during a voice
+    turn, so deny it with a reason the model can act on (answer without it,
+    or use a listed tool) instead of hanging until timeout."""
+    try:
+        _call("POST", f"/workstreams/{ws_id}/approve", {
+            "approved": False,
+            "feedback": "Voice mode: only read-only tools are allowed. Answer without this tool, "
+                        "or use one of the read-only homelab tools.",
+        })
+        print("[turnstone] denied a tool call that needs approval (voice mode is read-only)")
+    except urllib.error.URLError as e:
+        print(f"[turnstone] could not deny pending approval: {e!r}")
+
+
+def _ask_once(ws_id, message, timeout_s=120, poll_interval=0.5, on_poll=None, on_tool=None):
     """Send a message and poll for the response instead of trusting SSE.
 
     SSE turned out to have a real subscribe/publish race that survived
@@ -145,6 +283,7 @@ def ask(ws_id, message, timeout_s=120, poll_interval=0.5, on_poll=None):
 
     _call("POST", f"/workstreams/{ws_id}/send", {"message": message})
 
+    seen_tool_names = set()
     t0 = time.time()
     while time.time() - t0 < timeout_s:
         time.sleep(poll_interval)
@@ -180,7 +319,23 @@ def ask(ws_id, message, timeout_s=120, poll_interval=0.5, on_poll=None):
         # but explicitly None (confirmed live: AttributeError on a fresh
         # workstream's very first poll, before the server has attached any
         # live-state object yet). `or {}` also covers the None case.
-        if (detail.get("live") or {}).get("state") != "idle":
+        state = (detail.get("live") or {}).get("state")
+
+        # Report tool calls as they show up (for the "Checking X..." filler,
+        # and so ask() knows whether the turn actually checked anything).
+        for msg in detail.get("messages", []):
+            if msg.get("_event_id") in ids_before:
+                continue
+            for name in _tool_names(msg):
+                if name not in seen_tool_names:
+                    seen_tool_names.add(name)
+                    if on_tool:
+                        on_tool(name)
+
+        if state == "approval":
+            _deny_pending_approval(ws_id)
+            continue
+        if state != "idle":
             continue
 
         new_assistant_msgs = [

@@ -108,12 +108,14 @@ def main():
             print("Thinking", end="", flush=True)
             if first_turn:
                 ws_id, response = tc.create_conversation(
-                    model=tc.TURNSTONE_MODEL, first_message=text
+                    model=tc.TURNSTONE_MODEL, first_message=text,
+                    on_tool=lambda name: print(f" [{name}]", end="", flush=True),
                 )
                 print(f" [ws_id={ws_id}]", end="", flush=True)
                 first_turn = False
             else:
-                response = tc.ask(ws_id, text, on_poll=lambda: print(".", end="", flush=True))
+                response = tc.ask(ws_id, text, on_poll=lambda: print(".", end="", flush=True),
+                                  on_tool=lambda name: print(f" [{name}]", end="", flush=True))
             print(f"\nTurnstone: {response!r}\n")
 
             if response.strip():

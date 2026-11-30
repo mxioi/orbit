@@ -6,6 +6,8 @@ architectural feature absent from the device" -- and even on CPU it ran at
 architecture measured RTF 0.09x CPU-only on the exact same hardware and
 text -- ~25x faster than Kokoro, no GPU needed at all.
 """
+import os
+import random
 import re
 import time
 
@@ -73,6 +75,115 @@ def strip_markdown_for_speech(text):
     return text.strip()
 
 
+# Cap on how many sentences get spoken (ORBIT_MAX_SENTENCES, 0 = no cap).
+# Voice answers that run long lose the listener, and small models sometimes
+# don't stop at all -- on the phone version of Orbit a 9B model once kept
+# going with "No, I'm just checking. Anyway, is there anything else...?"
+# over and over, playing both sides of a conversation. 4 rather than the
+# phone's 3, since this client is also used for "explain X" questions.
+MAX_SPOKEN_SENTENCES = int(os.environ.get("ORBIT_MAX_SENTENCES", "4"))
+_OFFER_RE = re.compile(
+    r"\b(anything else|would you like (me|to)|let me know if|do you want me to|feel free to|"
+    r"is there something else)\b", re.I)
+
+
+def shorten_for_speech(text, max_sentences=None):
+    """Trim a reply to what's worth hearing. Walks the sentences and stops
+    at the first one that (a) offers more help ("Anything else I can help
+    with?") -- everything after such an offer was self-talk in every case
+    seen -- or (b) repeats an earlier sentence (a model looping on itself).
+    Then caps the sentence count. Runs on already-markdown-stripped text.
+    Never returns empty for a non-empty reply: if the very first sentence
+    is the offer, it's kept."""
+    max_sentences = MAX_SPOKEN_SENTENCES if max_sentences is None else max_sentences
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", text.replace("\n", " ").strip()) if s]
+    kept, seen = [], set()
+    for s in sentences:
+        key = re.sub(r"\W+", " ", s).strip().lower()
+        if kept and (_OFFER_RE.search(s) or key in seen):
+            break
+        seen.add(key)
+        kept.append(s)
+    if max_sentences > 0:
+        kept = kept[:max_sentences]
+    return " ".join(kept).strip()
+
+
+# Short "what I'm doing" lines spoken while a tool call runs, keyed by tool
+# name (the part after "mcp__<server>__"). Same idea as ChatGPT voice mode:
+# only when something is actually being checked (chat answers get no
+# filler), about the actual check, never the same phrase twice in a row.
+# Replaced a fixed "One moment, checking" on the phone version, which got
+# annoying fast. Unknown tools fall back to _generic.
+FILLERS = {
+    "proxmox_inventory": ["Let me see what's running on Proxmox.", "Looking at the virtual machines."],
+    "proxmox_storage": ["Checking the Proxmox storage.", "Let me look at the disks on Proxmox."],
+    "unraid_storage": ["Let me look at unraid.", "Checking the unraid array."],
+    "docker_ps": ["Having a look at the containers.", "Let me check Docker."],
+    "uptime_kuma_down": ["Having a look at Uptime Kuma.", "Let me see what's down.", "Checking the monitors."],
+    "plex_health": ["Let me check Plex.", "Looking at Plex."],
+    "tailscale_status": ["Checking Tailscale.", "Let me look at the tailnet."],
+    "duplicati_status": ["Checking the backups.", "Let me look at the backup jobs."],
+    "vault_status": ["Checking Vault.", "Let me look at Vault."],
+    "vaultwarden_health": ["Checking Vaultwarden."],
+    "zammad_open_tickets": ["Let me look at the tickets.", "Checking Zammad."],
+    "watchtower_report": ["Let me see what Watchtower updated."],
+    "ad_health": ["Checking Active Directory.", "Let me look at the domain controllers."],
+    "dns_health": ["Checking DNS."],
+    "wiki_search": ["Let me search the wiki.", "Looking that up in the wiki."],
+    "wiki_page": ["Reading the wiki page."],
+    "web_search": ["Let me look that up.", "Searching for that."],
+    "web_fetch": ["Reading that page."],
+    "_generic": ["Let me have a look.", "Okay, one sec.", "Let me see."],
+}
+# Tools too quick or too internal to announce (they'd just add speech
+# in front of a fast answer).
+_SILENT_TOOLS = {"tool_search", "recall", "memory", "read_file", "search"}
+
+
+class FillerVoice:
+    """Speaks at most one short filler per turn, the first time a tool that
+    actually takes a moment gets called. Phrases are synthesized lazily and
+    cached, so each one costs synthesis time only once per run. Playback is
+    non-blocking (sd.play), like the ack chime; the mic is already ignored
+    while THINKING (see assistant_app.mic_loop's callback), so the filler
+    can't be heard back as a new utterance."""
+
+    def __init__(self, piper_voice):
+        self._voice = piper_voice
+        self._cache = {}
+        self._last = {}
+        self._spoken_this_turn = False
+
+    def new_turn(self):
+        self._spoken_this_turn = False
+
+    def on_tool(self, tool_name):
+        if self._spoken_this_turn:
+            return
+        short = tool_name.split("__")[-1]
+        if short in _SILENT_TOOLS:
+            return
+        key = short if short in FILLERS else "_generic"
+        options = FILLERS[key]
+        last = self._last.get(key, -1)
+        idx = random.choice([i for i in range(len(options)) if i != last] or [0])
+        self._last[key] = idx
+        self._spoken_this_turn = True
+        try:
+            phrase = options[idx]
+            if phrase not in self._cache:
+                chunks = list(self._voice.synthesize(phrase, PIPER_SYNTHESIS_CONFIG))
+                if not chunks:
+                    return
+                self._cache[phrase] = (np.concatenate([c.audio_int16_array for c in chunks]),
+                                       chunks[0].sample_rate)
+            audio, sample_rate = self._cache[phrase]
+            sd.play(audio, sample_rate)
+        except Exception as e:  # a filler is never worth failing a turn over
+            print(f"[tts] filler failed: {e!r}")
+
+
 def play_ack_chime():
     """Instant audio feedback the moment VAD decides you've stopped talking
     -- fires before STT/LLM latency even starts, so there's *something*
@@ -118,12 +229,18 @@ def speak(piper_voice, text, on_amplitude=None, stop_event=None, on_synthesis_do
 
     Returns True if playback completed normally, False if it was stopped
     early via stop_event."""
-    clean = strip_markdown_for_speech(text)
+    # strip first: it gives every line terminal punctuation, which is what
+    # shorten_for_speech splits sentences on.
+    clean = shorten_for_speech(strip_markdown_for_speech(text))
     chunks = list(piper_voice.synthesize(clean, PIPER_SYNTHESIS_CONFIG))
     if not chunks:
         return True
     audio = np.concatenate([c.audio_int16_array for c in chunks])
     sample_rate = chunks[0].sample_rate
+    # Let a still-playing filler (FillerVoice, sd.play) or ack chime finish
+    # rather than talking over it. Usually already done by now, since
+    # synthesis above takes longer than a one-line filler.
+    sd.wait()
     if on_synthesis_done:
         on_synthesis_done()
 

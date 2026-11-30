@@ -58,6 +58,8 @@ explicit about what that means and where things actually go:
   that's a property of how you've configured Turnstone, not something this app
   does directly, but it's a real hop your words take that's easy to lose track of.
   Check your Turnstone server's own configuration if that distinction matters to you.
+- **If you create `.orbit_facts.txt`**, its text is sent to Turnstone along with the
+  first message of each conversation, the same way as what you say.
 
 ## Setup
 
@@ -99,6 +101,22 @@ Then:
 python assistant_app.py      # GUI, VAD-driven
 python voice_test.py         # CLI, push-to-talk fallback
 ```
+
+### Optional: voice tuning
+
+| Setting | What it does |
+|---|---|
+| `ORBIT_PERSONA` env var | Turnstone persona to use (default `researcher`). A persona with a *hard* tool allowlist that names the `mcp__homelab__*` tools answers status questions in one call; with `tool_search` in the allowlist, the model has to search for each MCP tool first. |
+| `.orbit_facts.txt` (gitignored) | One short paragraph about your environment (host names, what runs where). Sent with the first message of each conversation so "tell me about my setup" isn't invented. |
+| `.orbit_vocab.txt` (gitignored) | One line of words Whisper should expect (product and host names). Replaces the built-in self-hosting vocabulary in `stt.py`. |
+| `ORBIT_MAX_SENTENCES` env var | Cap on spoken sentences per reply (default 4, `0` = no cap). |
+
+Tools the client auto-approves are listed in `turnstone_client.py`
+(`VOICE_AUTO_APPROVE_TOOLS`: the researcher builtins plus the homelab MCP
+server's read-only checks). A tool call outside that list is **denied
+automatically** with a short reason, since there's nobody at a screen to
+approve it during a voice turn. Without that, the turn would sit in
+Turnstone's approval state until the 120 s timeout.
 
 ## Why Piper for TTS?
 

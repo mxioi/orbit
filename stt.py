@@ -32,6 +32,7 @@ _try_load_vulkan_backend()'s docstring for the exact fallback order.
 """
 import ctypes
 import os
+import re
 import sys
 import sysconfig
 import time
@@ -50,14 +51,44 @@ from faster_whisper import WhisperModel
 SAMPLE_RATE = 16000  # whisper (and Silero VAD) both want 16kHz mono
 WHISPER_CPP_MODELS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "whisper_cpp_models")
 
+# Vocabulary hint for Whisper. base.en has never heard most self-hosting
+# product names and turns them into ordinary words: on the phone version of
+# Orbit, "unraid" came out as "unread" (and got routed to the voicemail
+# check), "Proxmox" as "Foxbox" / "subproxmox", "Uptime Kuma" as "uptime
+# cuba". faster-whisper's initial_prompt biases decoding toward words that
+# appear in it, which fixed most of these. Override with your own words in a
+# gitignored .orbit_vocab.txt next to this file (one line of text, written
+# like something you'd say).
+_VOCAB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".orbit_vocab.txt")
+DEFAULT_VOCAB = (
+    "Orbit, what is the status of Proxmox? Uptime Kuma, unraid, Plex, Tailscale, Vaultwarden, "
+    "Duplicati, Zammad, Docker containers, Watchtower, Turnstone, backups."
+)
+VOCAB = (open(_VOCAB_FILE, encoding="utf-8").read().strip() if os.path.isfile(_VOCAB_FILE) else "") or DEFAULT_VOCAB
+
+# Mishearings the vocabulary hint didn't fully fix, seen in real transcripts.
+# Applied after either backend. Keep these narrow: "unread" is a real word,
+# so it's only rewritten when it isn't followed by messages/mail.
+_CORRECTIONS = [
+    (re.compile(r"\b(and |on )?un ?read\b(?!\s+(messages?|voicemails?|mail|emails?))", re.I), " on unraid"),
+    (re.compile(r"\b(proc? ?mocks|prox ?box|fox ?box)\b", re.I), "Proxmox"),
+    (re.compile(r"\buptime (cuba|coma|kumar|cuma)\b", re.I), "Uptime Kuma"),
+]
+
+
+def apply_corrections(text):
+    for pattern, replacement in _CORRECTIONS:
+        text = pattern.sub(replacement, text)
+    return re.sub(r"\s+", " ", text).strip()
+
 
 class _FasterWhisperBackend:
     def __init__(self, model):
         self._model = model
 
     def transcribe(self, audio):
-        segments, info = self._model.transcribe(audio, language="en")
-        return " ".join(seg.text.strip() for seg in segments)
+        segments, info = self._model.transcribe(audio, language="en", initial_prompt=VOCAB)
+        return apply_corrections(" ".join(seg.text.strip() for seg in segments))
 
 
 class _PyWhisperCppBackend:
@@ -65,8 +96,11 @@ class _PyWhisperCppBackend:
         self._model = model
 
     def transcribe(self, audio):
+        # No vocabulary hint here: not verified that this pywhispercpp
+        # build accepts initial_prompt, and this path can't be tested from
+        # the machine this change was written on. Corrections still apply.
         segments = self._model.transcribe(audio)
-        return " ".join(seg.text.strip() for seg in segments)
+        return apply_corrections(" ".join(seg.text.strip() for seg in segments))
 
 
 def _try_load_vulkan_backend():

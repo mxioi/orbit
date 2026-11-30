@@ -341,11 +341,18 @@ def process_utterance(app_state, whisper_model, piper_voice, audio, known_text=N
             app_state.set_state(LISTENING)
             return
 
+        # "Checking Proxmox..." while a tool call runs -- see tts.FillerVoice.
+        filler = getattr(app_state, "filler", None)
+        on_tool = None
+        if filler is not None:
+            filler.new_turn()
+            on_tool = filler.on_tool
         if app_state.ws_id is None:
-            app_state.ws_id, response = tc.create_conversation(model=tc.TURNSTONE_MODEL, first_message=text)
+            app_state.ws_id, response = tc.create_conversation(
+                model=tc.TURNSTONE_MODEL, first_message=text, on_tool=on_tool)
             print(f"[turnstone] ws_id={app_state.ws_id}")
         else:
-            response = tc.ask(app_state.ws_id, text)
+            response = tc.ask(app_state.ws_id, text, on_tool=on_tool)
         print(f"Turnstone: {response!r}")
     except Exception as e:
         print(f"[process_utterance] turn failed, recovering to LISTENING: {e!r}")
@@ -763,6 +770,7 @@ def main():
         piper_future = ThreadPoolExecutor(max_workers=1).submit(tts.load_piper)
         whisper_model = stt.load_whisper()
         piper_voice = piper_future.result()
+        app_state.filler = tts.FillerVoice(piper_voice)
 
         app_state.set_state(LISTENING)
         app_state._push_sensitivity_label()
